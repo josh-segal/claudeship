@@ -232,3 +232,103 @@ def test_json_output_keys_present(state_file, projects_dir):
             "output_tokens",
             "cache_read_tokens",
         } <= b.keys()
+
+
+# ── Incremental scan cache ────────────────────────────────────────────────────
+
+
+def test_cached_scan_of_unchanged_file_reuses_stored_totals_without_rereading(
+    state_file, projects_dir
+):
+    from usage import compute_usage
+
+    proj = projects_dir / "proj"
+    proj.mkdir()
+    write_jsonl(proj, "session.jsonl", [make_entry(ts())])
+    cache = {}
+    compute_usage(str(projects_dir), NOW, cache)
+    path = str(proj / "session.jsonl")
+    cache[path]["days"] = {NOW.date().isoformat(): [1.0, 0, 0, 0]}
+    buckets = compute_usage(str(projects_dir), NOW, cache)
+    assert buckets["daily"]["cost"] == pytest.approx(1.0)
+
+
+def test_cached_scan_counts_appended_lines_once_and_old_lines_once(
+    state_file, projects_dir
+):
+    from usage import compute_usage
+
+    proj = projects_dir / "proj"
+    proj.mkdir()
+    path = proj / "session.jsonl"
+    write_jsonl(proj, "session.jsonl", [make_entry(ts())])
+    cache = {}
+    compute_usage(str(projects_dir), NOW, cache)
+    with path.open("a") as f:
+        f.write(make_entry(ts(hours_ago=1)) + "\n")
+    buckets = compute_usage(str(projects_dir), NOW, cache)
+    assert buckets["daily"]["cost"] == pytest.approx(2 * DEFAULT_COST)
+
+
+def test_cached_scan_waits_for_a_partly_written_last_line_before_counting_it(
+    state_file, projects_dir
+):
+    from usage import compute_usage
+
+    proj = projects_dir / "proj"
+    proj.mkdir()
+    path = proj / "session.jsonl"
+    line = make_entry(ts())
+    path.write_text(line[:20])
+    cache = {}
+    assert compute_usage(str(projects_dir), NOW, cache)["daily"]["cost"] == 0
+    path.write_text(line + "\n")
+    buckets = compute_usage(str(projects_dir), NOW, cache)
+    assert buckets["daily"]["cost"] == pytest.approx(DEFAULT_COST)
+
+
+def test_cached_scan_rereads_a_file_that_shrank_so_removed_lines_stop_counting(
+    state_file, projects_dir
+):
+    from usage import compute_usage
+
+    proj = projects_dir / "proj"
+    proj.mkdir()
+    write_jsonl(proj, "session.jsonl", [make_entry(ts()), make_entry(ts())])
+    cache = {}
+    compute_usage(str(projects_dir), NOW, cache)
+    write_jsonl(proj, "session.jsonl", [make_entry(ts())])
+    buckets = compute_usage(str(projects_dir), NOW, cache)
+    assert buckets["daily"]["cost"] == pytest.approx(DEFAULT_COST)
+
+
+def test_cached_scan_drops_deleted_files_from_totals_and_cache(
+    state_file, projects_dir
+):
+    from usage import compute_usage
+
+    proj = projects_dir / "proj"
+    proj.mkdir()
+    write_jsonl(proj, "session.jsonl", [make_entry(ts())])
+    cache = {}
+    compute_usage(str(projects_dir), NOW, cache)
+    (proj / "session.jsonl").unlink()
+    buckets = compute_usage(str(projects_dir), NOW, cache)
+    assert buckets["daily"]["cost"] == 0
+    assert cache == {}
+
+
+def test_daily_history_puts_cost_on_the_utc_day_of_each_entry(state_file, projects_dir):
+    from usage import compute_daily_history
+
+    proj = projects_dir / "proj"
+    proj.mkdir()
+    write_jsonl(
+        proj,
+        "session.jsonl",
+        [make_entry(ts()), make_entry(ts(days_ago=3)), make_entry(ts(days_ago=20))],
+    )
+    daily = compute_daily_history(str(projects_dir), NOW)
+    assert daily[15] == pytest.approx(DEFAULT_COST)
+    assert daily[12] == pytest.approx(DEFAULT_COST)
+    assert sum(daily.values()) == pytest.approx(2 * DEFAULT_COST)

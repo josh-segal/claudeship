@@ -59,47 +59,132 @@ def _estimate_cost(entry: dict) -> float:
     return (inp * p_inp + out * p_out + cr * p_cr + cw * p_cw) / 1_000_000
 
 
-def compute_daily_history(projects_dir: str, now: datetime) -> dict:
+CACHE_PATH = os.path.expanduser("~/.claude/usage-cache.json")
+
+
+def load_cache() -> dict:
+    try:
+        with open(CACHE_PATH) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_cache(cache: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
+        tmp = f"{CACHE_PATH}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(cache, f)
+        os.replace(tmp, CACHE_PATH)
+    except OSError:
+        pass
+
+
+def _add_line(days: dict, raw: bytes) -> None:
+    line = raw.strip()
+    if not line:
+        return
+    try:
+        entry = json.loads(line)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return
+    if not isinstance(entry, dict) or entry.get("type") != "assistant":
+        return
+    ts = parse_ts(entry.get("timestamp"))
+    if ts is None:
+        return
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    cost = _estimate_cost(entry)
+    if not cost:
+        return
+    usage = entry.get("message", {}).get("usage", {}) or {}
+    day = days.setdefault(
+        ts.astimezone(timezone.utc).date().isoformat(), [0.0, 0, 0, 0]
+    )
+    day[0] += cost
+    day[1] += usage.get("input_tokens", 0) or 0
+    day[2] += usage.get("output_tokens", 0) or 0
+    day[3] += usage.get("cache_read_input_tokens", 0) or 0
+
+
+def _scan_file(path: str, cached: dict | None) -> dict | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if (
+        cached
+        and cached.get("size") == st.st_size
+        and cached.get("mtime_ns") == st.st_mtime_ns
+    ):
+        return cached
+    if cached and st.st_size >= cached.get("offset", 0):
+        offset = cached.get("offset", 0)
+        days = {k: list(v) for k, v in cached.get("days", {}).items()}
+    else:
+        offset, days = 0, {}
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            data = f.read()
+    except OSError:
+        return None
+    last_nl = data.rfind(b"\n")
+    for raw in data[: last_nl + 1].split(b"\n"):
+        _add_line(days, raw)
+    return {
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "offset": offset + last_nl + 1,
+        "days": days,
+    }
+
+
+def day_totals(projects_dir: str, cache: dict | None = None) -> dict:
+    """Per-UTC-day [cost, input, output, cache_read] totals across all transcripts.
+
+    `cache` maps file path -> scan state; files whose size and mtime are unchanged
+    are not reread, and files that only grew are read from the last offset."""
+    if cache is None:
+        cache = {}
+    totals: dict = {}
+    if not os.path.isdir(projects_dir):
+        return totals
+    root = os.path.join(projects_dir, "")
+    seen = set()
+    for jsonl_path in glob.glob(
+        os.path.join(projects_dir, "**", "*.jsonl"), recursive=True
+    ):
+        seen.add(jsonl_path)
+        state = _scan_file(jsonl_path, cache.get(jsonl_path))
+        if state is None:
+            cache.pop(jsonl_path, None)
+            continue
+        cache[jsonl_path] = state
+        for day, vals in state["days"].items():
+            t = totals.setdefault(day, [0.0, 0, 0, 0])
+            for i, v in enumerate(vals):
+                t[i] += v
+    for path in [p for p in cache if p.startswith(root) and p not in seen]:
+        del cache[path]
+    return totals
+
+
+def compute_daily_history(
+    projects_dir: str, now: datetime, cache: dict | None = None
+) -> dict:
     """Compute per-day cost for every day of the current month. Returns {day_number: cost}."""
     import calendar
 
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    month_start = today_start.replace(day=1)
     days_in_month = calendar.monthrange(now.year, now.month)[1]
-
     daily = {d: 0.0 for d in range(1, days_in_month + 1)}
-
-    if os.path.isdir(projects_dir):
-        pattern = os.path.join(projects_dir, "**", "*.jsonl")
-        for jsonl_path in glob.glob(pattern, recursive=True):
-            try:
-                with open(jsonl_path, "r", errors="replace") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            entry = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if entry.get("type") != "assistant":
-                            continue
-                        ts = parse_ts(entry.get("timestamp"))
-                        if ts is None:
-                            continue
-                        if ts >= month_start and ts < month_start.replace(
-                            day=days_in_month,
-                            hour=23,
-                            minute=59,
-                            second=59,
-                            microsecond=999999,
-                        ) + timedelta(microseconds=1):
-                            cost = _estimate_cost(entry)
-                            if cost:
-                                daily[ts.day] += cost
-            except OSError:
-                continue
-
+    prefix = now.strftime("%Y-%m-")
+    for day, vals in day_totals(projects_dir, cache).items():
+        if day.startswith(prefix):
+            daily[int(day[-2:])] += vals[0]
     return daily
 
 
@@ -203,85 +288,35 @@ def render_chart(
     print()
 
 
-def compute_usage(projects_dir: str, now: datetime) -> dict:
+def compute_usage(projects_dir: str, now: datetime, cache: dict | None = None) -> dict:
     """Compute usage buckets from JSONL files. Returns daily/weekly/monthly dicts."""
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     week_start = today_start - timedelta(days=today_start.weekday())
     month_start = today_start.replace(day=1)
-
-    buckets = {
-        "daily": {
-            "cost": 0.0,
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_read_tokens": 0,
-        },
-        "weekly": {
-            "cost": 0.0,
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_read_tokens": 0,
-        },
-        "monthly": {
-            "cost": 0.0,
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_read_tokens": 0,
-        },
+    starts = {
+        "daily": today_start.date().isoformat(),
+        "weekly": week_start.date().isoformat(),
+        "monthly": month_start.date().isoformat(),
     }
 
-    if os.path.isdir(projects_dir):
-        pattern = os.path.join(projects_dir, "**", "*.jsonl")
-        for jsonl_path in glob.glob(pattern, recursive=True):
-            try:
-                with open(jsonl_path, "r", errors="replace") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            entry = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
+    buckets = {
+        period: {
+            "cost": 0.0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+        }
+        for period in starts
+    }
 
-                        if entry.get("type") != "assistant":
-                            continue
-
-                        ts = parse_ts(entry.get("timestamp"))
-                        if ts is None:
-                            continue
-
-                        cost = _estimate_cost(entry)
-                        if not cost:
-                            continue
-
-                        usage = entry.get("message", {}).get("usage", {}) or {}
-                        inp = usage.get("input_tokens", 0) or 0
-                        out = usage.get("output_tokens", 0) or 0
-                        cache = usage.get("cache_read_input_tokens", 0) or 0
-
-                        if ts >= month_start:
-                            b = buckets["monthly"]
-                            b["cost"] += cost
-                            b["input_tokens"] += inp
-                            b["output_tokens"] += out
-                            b["cache_read_tokens"] += cache
-
-                        if ts >= week_start:
-                            b = buckets["weekly"]
-                            b["cost"] += cost
-                            b["input_tokens"] += inp
-                            b["output_tokens"] += out
-                            b["cache_read_tokens"] += cache
-
-                        if ts >= today_start:
-                            b = buckets["daily"]
-                            b["cost"] += cost
-                            b["input_tokens"] += inp
-                            b["output_tokens"] += out
-                            b["cache_read_tokens"] += cache
-            except OSError:
-                continue
+    for day, (cost, inp, out, cache_read) in day_totals(projects_dir, cache).items():
+        for period, start in starts.items():
+            if day >= start:
+                b = buckets[period]
+                b["cost"] += cost
+                b["input_tokens"] += inp
+                b["output_tokens"] += out
+                b["cache_read_tokens"] += cache_read
 
     for b in buckets.values():
         b["cost"] = round(b["cost"], 6)
@@ -308,13 +343,14 @@ def main():
     now = datetime.now(timezone.utc)
 
     accounts = load_accounts()
+    cache = load_cache()
 
     # Compute per-account usage
     per_account = {}
     for name, info in accounts.items():
         config_dir = os.path.expanduser(info.get("config_dir", ""))
         projects_dir = os.path.join(config_dir, "projects")
-        per_account[name] = compute_usage(projects_dir, now)
+        per_account[name] = compute_usage(projects_dir, now, cache)
 
     # Aggregate totals across all accounts (or fall back to default path)
     if per_account:
@@ -336,7 +372,9 @@ def main():
         for period in totals:
             totals[period]["cost"] = round(totals[period]["cost"], 6)
     else:
-        totals = compute_usage(os.path.expanduser("~/.claude/projects"), now)
+        totals = compute_usage(os.path.expanduser("~/.claude/projects"), now, cache)
+
+    save_cache(cache)
 
     write_state(
         {
@@ -362,14 +400,16 @@ def main():
             for name, info in accounts.items():
                 config_dir = os.path.expanduser(info.get("config_dir", ""))
                 projects_dir = os.path.join(config_dir, "projects")
-                acct_daily = compute_daily_history(projects_dir, now)
+                acct_daily = compute_daily_history(projects_dir, now, cache)
                 total = sum(acct_daily.values())
                 display = info.get("display_name", name)
                 monthly_limit = info.get("monthly_limit", 0)
                 weekly_limit = monthly_limit / 4 if monthly_limit else 0
                 render_chart(acct_daily, now, total, display, weekly_limit)
         else:
-            daily = compute_daily_history(os.path.expanduser("~/.claude/projects"), now)
+            daily = compute_daily_history(
+                os.path.expanduser("~/.claude/projects"), now, cache
+            )
             total = sum(daily.values())
             render_chart(daily, now, total, "Claude Code")
         return
