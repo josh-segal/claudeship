@@ -1,6 +1,6 @@
 cask "claude-notifier" do
-  version "0.0.9"
-  sha256 "e46b89daba1f9a4307ebe6fe854c8e6dff74359a1fd6dbb3cd1c747c0929f311"
+  version "0.0.10"
+  sha256 "f841748892e459147911e28349b0c58108d0921ccb72ff54e20e3bd577198c0e"
 
   url "https://github.com/josh-segal/claudeship/releases/download/v#{version}/ClaudeNotifier.zip"
   name "Claude Notifier"
