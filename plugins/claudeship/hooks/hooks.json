@@ -6,10 +6,6 @@
           {
             "type": "command",
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/src/hooks/notifications/notify-session-register.sh\""
-          },
-          {
-            "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/src/hooks/backup-init.sh\""
           }
         ]
       }
@@ -67,15 +63,6 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/src/hooks/backup-pre-edit.sh\""
-          }
-        ]
-      },
-      {
-        "matcher": "Read|Edit|Write",
-        "hooks": [
-          {
-            "type": "command",
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/src/hooks/protect-files.sh\""
           }
         ]
@@ -125,10 +112,6 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/src/hooks/quality-gate.sh\""
-          },
-          {
-            "type": "command",
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/src/hooks/notifications/notify-subagent-stop.sh\""
           }
         ]
@@ -140,10 +123,6 @@
           {
             "type": "command",
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/src/hooks/stop.sh\""
-          },
-          {
-            "type": "command",
-            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/src/hooks/quality-gate.sh\""
           },
           {
             "type": "command",
